@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, simpledialog
+
+ROOT = Path(__file__).resolve().parent
+LOGO = ROOT / "assets" / "technova_company_logo.png"
+AUTH_DIR = Path.home() / ".config" / "technova"
+AUTH_FILE = AUTH_DIR / "gui_auth.json"
+BG = "#080b18"
+PANEL = "#11172b"
+PANEL2 = "#18213a"
+CYAN = "#28d9ff"
+PURPLE = "#9b6cff"
+WHITE = "#f4f7ff"
+MUTED = "#9aa8c7"
+
+# Deliberately limited to read-only diagnostics and device information.
+SAFE_COMMANDS = {
+    "Device list": ["devices"],
+    "Device information": ["info"],
+    "Full diagnostics": ["diagnostics"],
+    "Network diagnostics": ["network"],
+    "Official network unlock check": ["network-unlock-check"],
+    "Chipset identification": ["chipset"],
+    "Firmware information": ["firmware"],
+    "Device profile": ["profile"],
+    "Connectivity": ["connectivity"],
+    "Device health": ["health"],
+    "Installed app inventory": ["apps"],
+}
+
+
+def derive(password: str, salt: bytes) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 240_000).hex()
+
+
+def load_auth():
+    try:
+        data = json.loads(AUTH_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and data.get("username") and data.get("salt") and data.get("hash") else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def save_auth(username: str, password: str):
+    AUTH_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(AUTH_DIR, 0o700)
+    salt = secrets.token_bytes(16)
+    data = {"username": username, "salt": salt.hex(), "hash": derive(password, salt)}
+    AUTH_FILE.write_text(json.dumps(data), encoding="utf-8")
+    os.chmod(AUTH_FILE, 0o600)
+
+
+class TechnovaGUI(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("TECHNOVA TECHNOLOGIES")
+        self.geometry("1080x720")
+        self.minsize(900, 620)
+        self.configure(bg=BG)
+        self.logo_image = None
+        if LOGO.exists():
+            try:
+                self.logo_image = tk.PhotoImage(file=str(LOGO))
+                factor = max(1, self.logo_image.width() // 720)
+                if factor > 1:
+                    self.logo_image = self.logo_image.subsample(factor, factor)
+            except tk.TclError:
+                self.logo_image = None
+        self.show_login()
+
+    def clear(self):
+        for child in self.winfo_children():
+            child.destroy()
+
+    def brand(self, parent, compact=False):
+        if self.logo_image:
+            tk.Label(parent, image=self.logo_image, bg=parent.cget("bg")).pack(pady=(8, 12))
+        else:
+            tk.Label(parent, text="✦", font=("Arial", 54), fg=CYAN, bg=parent.cget("bg")).pack()
+            tk.Label(parent, text="TECHNOVA", font=("Arial", 30, "bold"), fg=WHITE, bg=parent.cget("bg")).pack()
+            tk.Label(parent, text="TECHNOLOGIES", font=("Arial", 10, "bold"), fg=PURPLE, bg=parent.cget("bg")).pack(pady=(0, 12))
+
+    def show_login(self):
+        self.clear()
+        outer = tk.Frame(self, bg=BG)
+        outer.pack(fill="both", expand=True)
+        self.brand(outer)
+        card = tk.Frame(outer, bg=PANEL, padx=34, pady=28, highlightthickness=1, highlightbackground="#26345c")
+        card.pack(pady=8)
+        tk.Label(card, text="SECURE WORKSPACE", font=("Arial", 17, "bold"), fg=WHITE, bg=PANEL).pack(pady=(0, 5))
+        tk.Label(card, text="Sign in to TECHNOVA", font=("Arial", 10), fg=MUTED, bg=PANEL).pack(pady=(0, 22))
+        self.username = tk.Entry(card, font=("Arial", 12), width=30, bg=PANEL2, fg=WHITE, insertbackground=WHITE, relief="flat")
+        self.username.pack(ipady=10, pady=7)
+        self.username.insert(0, "Username")
+        self.username.bind("<FocusIn>", lambda _e: self._placeholder(self.username, "Username"))
+        self.password = tk.Entry(card, font=("Arial", 12), width=30, bg=PANEL2, fg=WHITE, insertbackground=WHITE, relief="flat", show="●")
+        self.password.pack(ipady=10, pady=7)
+        self.password.insert(0, "Password")
+        self.password.bind("<FocusIn>", lambda _e: self._placeholder(self.password, "Password", True))
+        tk.Button(card, text="SIGN IN", command=self.login, font=("Arial", 11, "bold"), bg="#087fce", fg="white", activebackground=PURPLE, activeforeground="white", relief="flat", cursor="hand2", padx=30, pady=11).pack(fill="x", pady=(18, 8))
+        tk.Label(outer, text="Innovating Today, Empowering Tomorrow", font=("Arial", 10, "italic"), fg=MUTED, bg=BG).pack(pady=12)
+        self.bind("<Return>", lambda _e: self.login())
+        self.username.focus_set()
+
+    @staticmethod
+    def _placeholder(entry, value, secret=False):
+        if entry.get() == value:
+            entry.delete(0, "end")
+
+    def login(self):
+        username = self.username.get().strip()
+        password = self.password.get()
+        if not username or username == "Username" or not password or password == "Password":
+            messagebox.showwarning("Sign in", "Enter your username and password.")
+            return
+        auth = load_auth()
+        if auth is None:
+            if len(password) < 10:
+                messagebox.showwarning("Create local account", "For first-time setup, choose a password with at least 10 characters.")
+                return
+            if not messagebox.askyesno("First-time setup", "No local TECHNOVA GUI account exists. Create this username and password on this computer?"):
+                return
+            save_auth(username, password)
+            messagebox.showinfo("Account created", "Local TECHNOVA GUI account created. You are now signed in on this computer.")
+            self.show_dashboard(username)
+            return
+        try:
+            valid = secrets.compare_digest(auth["username"], username) and secrets.compare_digest(auth["hash"], derive(password, bytes.fromhex(auth["salt"])))
+        except (KeyError, ValueError, TypeError):
+            valid = False
+        if valid:
+            self.show_dashboard(username)
+        else:
+            messagebox.showerror("Sign in failed", "Username or password is incorrect.")
+
+    def show_dashboard(self, username):
+        self.unbind("<Return>")
+        self.clear()
+        header = tk.Frame(self, bg=PANEL, padx=22, pady=12)
+        header.pack(fill="x")
+        tk.Label(header, text="✦  TECHNOVA", font=("Arial", 21, "bold"), fg=CYAN, bg=PANEL).pack(side="left")
+        tk.Label(header, text=f"TECHNOLOGIES   •   Welcome, {username}", font=("Arial", 10), fg=MUTED, bg=PANEL).pack(side="right")
+        body = tk.Frame(self, bg=BG, padx=24, pady=20)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text="DEVICE SERVICE CONSOLE", font=("Arial", 20, "bold"), fg=WHITE, bg=BG).pack(anchor="w")
+        tk.Label(body, text="Read-only device information and diagnostics", font=("Arial", 10), fg=MUTED, bg=BG).pack(anchor="w", pady=(3, 16))
+        content = tk.Frame(body, bg=BG)
+        content.pack(fill="both", expand=True)
+        menu = tk.Frame(content, bg=PANEL, padx=14, pady=14)
+        menu.pack(side="left", fill="y", padx=(0, 16))
+        tk.Label(menu, text="DIAGNOSTICS", font=("Arial", 11, "bold"), fg=CYAN, bg=PANEL).pack(anchor="w", pady=(0, 10))
+        for label, args in SAFE_COMMANDS.items():
+            tk.Button(menu, text=label, command=lambda a=args, n=label: self.run_command(n, a), anchor="w", width=27, bg=PANEL2, fg=WHITE, activebackground="#164a76", activeforeground="white", relief="flat", padx=10, pady=7, cursor="hand2").pack(fill="x", pady=3)
+        right = tk.Frame(content, bg=PANEL, padx=16, pady=14)
+        right.pack(side="left", fill="both", expand=True)
+        row = tk.Frame(right, bg=PANEL)
+        row.pack(fill="x")
+        tk.Label(row, text="OUTPUT", font=("Arial", 11, "bold"), fg=CYAN, bg=PANEL).pack(side="left")
+        tk.Button(row, text="Clear", command=self.clear_output, bg=PANEL2, fg=WHITE, relief="flat").pack(side="right")
+        self.output = tk.Text(right, bg="#070b14", fg="#d9e7ff", insertbackground=WHITE, font=("DejaVu Sans Mono", 10), relief="flat", wrap="word")
+        self.output.pack(fill="both", expand=True, pady=(10, 0))
+        self.output.insert("end", "TECHNOVA is ready. Connect an authorized Android device through USB, then choose a diagnostic.\n")
+        self.output.configure(state="disabled")
+        tk.Label(body, text="Safety: this GUI exposes read-only diagnostics only. Existing CLI and engine files are not modified.", font=("Arial", 9), fg=MUTED, bg=BG).pack(anchor="w", pady=(12, 0))
+
+    def clear_output(self):
+        self.output.configure(state="normal")
+        self.output.delete("1.0", "end")
+        self.output.configure(state="disabled")
+
+    def append_output(self, text):
+        self.output.configure(state="normal")
+        self.output.insert("end", text + "\n")
+        self.output.see("end")
+        self.output.configure(state="disabled")
+
+    def run_command(self, label, args):
+        self.append_output(f"\n===== {label} =====\nRunning: python -m technova {' '.join(args)}\n")
+        def worker():
+            try:
+                result = subprocess.run([sys.executable, "-m", "technova", *args], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+                output = result.stdout or "(No output)"
+                status = f"Exit code: {result.returncode}"
+            except subprocess.TimeoutExpired:
+                output, status = "Command timed out after 180 seconds.", "TIMEOUT"
+            except Exception as exc:
+                output, status = str(exc), "ERROR"
+            self.after(0, lambda: self.append_output(output + "\n" + status))
+        threading.Thread(target=worker, daemon=True).start()
+
+
+if __name__ == "__main__":
+    app = TechnovaGUI()
+    app.mainloop()

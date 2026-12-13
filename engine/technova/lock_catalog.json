@@ -1,0 +1,10 @@
+[
+  "MDM / CORPORATE / COMPANY LOCK (Device Owner, Admin) - data preserved",
+  "KNOX GUARD / BANK / FINANCE LOCK (Samsung KG) - data preserved",
+  "SCREEN LOCK (PIN / Pattern / Password) - requires root, data preserved",
+  "FRP (Google Account Lock) - data preserved attempt",
+  "MTK BOOTROM (MediaTek crash + unlock) - data erased",
+  "EDL QUALCOMM (9008 firehose wipe) - data erased",
+  "AUTO - ALL LOCKS (full chain, keep data attempt)",
+  "FULL WIPE - ALL LOCKS (data will be erased!)"
+]
