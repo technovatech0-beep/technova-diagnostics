@@ -374,6 +374,8 @@ class TechnovaGUI(tk.Tk):
             ("Lock Categories", self.show_lock_categories),
             ("Diagnostics", self.show_diagnostics),
             ("Security & Recovery", self.show_security_recovery),
+            ("Purchase / Activate", self.show_purchase_activate),
+            ("License Status", self.show_license_status),
         ]
 
         for label, action in buttons:
@@ -506,6 +508,247 @@ class TechnovaGUI(tk.Tk):
             "Security & Recovery Status",
             ["security-status"]
         )
+
+    def show_purchase_activate(self):
+        """TECHNOVA purchase flow: quote, order, explicit collection, verify."""
+        self.clear_page()
+        tk.Label(
+            self.page_area, text="PURCHASE / ACTIVATE TECHNOVA",
+            font=("Arial", 17, "bold"), fg=CYAN, bg=PANEL
+        ).pack(anchor="w", padx=18, pady=(18, 6))
+        tk.Label(
+            self.page_area,
+            text=("Malawi payments use INFI PAY through Airtel Money or Mpamba. "
+                  "International prices are quote-only until USD collection is configured.\n"
+                  "Only use a payment number with the account holder's permission."),
+            font=("Arial", 10), fg=MUTED, bg=PANEL, justify="left", wraplength=680
+        ).pack(anchor="w", padx=18, pady=(0, 12))
+
+        form = tk.Frame(self.page_area, bg=PANEL)
+        form.pack(anchor="w", padx=18, fill="x")
+
+        def field(label, default=""):
+            tk.Label(form, text=label, font=("Arial", 10, "bold"), fg=WHITE, bg=PANEL).pack(anchor="w", pady=(7, 2))
+            entry = tk.Entry(form, width=42, font=("Arial", 10), bg=PANEL2, fg=WHITE,
+                             insertbackground=WHITE, relief="flat")
+            entry.pack(anchor="w", ipady=7)
+            if default:
+                entry.insert(0, default)
+            return entry
+
+        customer_entry = field("Customer name")
+        phone_entry = field("Mobile money number (e.g. 0991234567)")
+
+        def choice(label, values, default):
+            tk.Label(form, text=label, font=("Arial", 10, "bold"), fg=WHITE, bg=PANEL).pack(anchor="w", pady=(9, 2))
+            variable = tk.StringVar(value=default)
+            menu = tk.OptionMenu(form, variable, *values)
+            menu.configure(bg=PANEL2, fg=WHITE, activebackground="#164a76", relief="flat", width=28)
+            menu["menu"].configure(bg=PANEL2, fg=WHITE)
+            menu.pack(anchor="w")
+            return variable
+
+        provider_var = choice("Payment provider", ["Airtel Money", "Mpamba"], "Airtel Money")
+        plan_var = choice("Plan", ["WEEK", "MONTH", "YEAR"], "MONTH")
+        tier_var = choice("Tier", ["1", "2", "3", "4", "5"], "1")
+        region_var = choice("Pricing region", ["MALAWI_ONLY", "INTERNATIONAL"], "MALAWI_ONLY")
+
+        quote_label = tk.Label(self.page_area, text="Select options and request a price quote.",
+                               font=("Arial", 11, "bold"), fg=CYAN, bg=PANEL, justify="left")
+        quote_label.pack(anchor="w", padx=18, pady=(14, 8))
+        status_label = tk.Label(self.page_area, text="No payment order created.",
+                                font=("Arial", 10), fg=WHITE, bg=PANEL, justify="left", wraplength=700)
+        status_label.pack(anchor="w", padx=18, pady=6)
+        self._technova_payment_order = None
+
+        actions = tk.Frame(self.page_area, bg=PANEL)
+        actions.pack(anchor="w", padx=18, pady=10)
+
+        def set_status(message, color=WHITE):
+            if status_label.winfo_exists():
+                status_label.configure(text=message, fg=color)
+
+        def run_background(work, on_success, button=None):
+            if button:
+                button.configure(state="disabled")
+            def worker():
+                try:
+                    result = work()
+                    error = None
+                except Exception as exc:
+                    result, error = None, str(exc)
+                def finish():
+                    if not self.winfo_exists() or not status_label.winfo_exists():
+                        return
+                    if button:
+                        button.configure(state="normal")
+                    if error:
+                        set_status(error, "#ff9b9b")
+                    else:
+                        on_success(result)
+                self.after(0, finish)
+            threading.Thread(target=worker, daemon=True).start()
+
+        def selected():
+            return plan_var.get(), int(tier_var.get()), region_var.get()
+
+        def request_quote():
+            from technova.licensing import get_technova_quote, LicensingServiceError
+            plan, tier, region = selected()
+            def success(quote):
+                quote_label.configure(
+                    text=(f"{quote.get('price_display')}  |  {plan}  |  Tier {tier}\n"
+                          f"Increase over PRT base: {quote.get('increase_percent')}%\n"
+                          f"{quote.get('payment_status')}"),
+                    fg=CYAN,
+                )
+                if region == "INTERNATIONAL":
+                    set_status("International USD is quote-only. No payment will be collected.", MUTED)
+                else:
+                    set_status("Quote received. Create an order when ready.", WHITE)
+            run_background(lambda: get_technova_quote(plan, tier, region), success)
+
+        def create_order():
+            from technova.licensing import create_technova_payment_order
+            if region_var.get() != "MALAWI_ONLY":
+                set_status("USD collection is not configured. International orders cannot be created.", "#ffcf70")
+                return
+            name, phone = customer_entry.get().strip(), phone_entry.get().strip()
+            if not name or not phone:
+                set_status("Enter the customer name and mobile money number.", "#ffcf70")
+                return
+            provider = "airtel" if provider_var.get() == "Airtel Money" else "mpamba"
+            plan, tier, _region = selected()
+            def success(order):
+                self._technova_payment_order = order
+                set_status(
+                    f"ORDER CREATED — {order.get('order_id')}\n"
+                    f"Reference: {order.get('transaction_reference')}\n"
+                    f"Amount: {order.get('currency')} {order.get('amount')}\n"
+                    f"Provider: {provider_var.get()}\n"
+                    "No money has been collected yet. Review the amount before continuing.",
+                    CYAN,
+                )
+                collect_button.configure(state="normal")
+            run_background(lambda: create_technova_payment_order(
+                name, provider, phone, plan, tier, region="MALAWI_ONLY"
+            ), success, order_button)
+
+        def start_collection():
+            from technova.licensing import start_technova_payment_collection
+            order = self._technova_payment_order
+            if not order:
+                set_status("Create a payment order first.", "#ffcf70")
+                return
+            amount = f"{order.get('currency')} {order.get('amount')}"
+            if not messagebox.askyesno(
+                "Confirm mobile money request",
+                f"INFI PAY will request {amount} from {order.get('provider')} number ending "
+                f"{str(phone_entry.get())[-4:]}.\n\nProceed only if the account holder has approved this payment.",
+            ):
+                return
+            def success(result):
+                set_status(
+                    f"Collection request submitted.\nReference: {result.get('transaction_reference')}\n"
+                    "Check the phone for the provider prompt. Then select VERIFY PAYMENT. "
+                    "A request submission is not proof of payment.", CYAN
+                )
+                verify_button.configure(state="normal")
+            run_background(lambda: start_technova_payment_collection(order["order_id"]), success, collect_button)
+
+        def verify_payment():
+            from technova.licensing import verify_technova_payment_order, get_local_license_path
+            order = self._technova_payment_order
+            if not order:
+                set_status("Create a payment order first.", "#ffcf70")
+                return
+            def success(result):
+                if result.get("license_key_returned"):
+                    set_status(
+                        "PAYMENT VERIFIED — TECHNOVA LICENSE ACTIVATED.\n"
+                        f"License ID: {result.get('license_id')}\n"
+                        f"Key saved securely at: {get_local_license_path()}\n"
+                        "Open License Status to validate it.", "#68e0a3"
+                    )
+                elif result.get("success") and result.get("already_processed"):
+                    set_status("This order was already processed. The one-time key is not reissued. Check License Status.", CYAN)
+                else:
+                    set_status(
+                        f"Payment not yet verified ({result.get('payment_status', 'PENDING')}). "
+                        "No license has been activated. You may verify again after payment completes.",
+                        "#ffcf70",
+                    )
+            run_background(lambda: verify_technova_payment_order(order["order_id"]), success, verify_button)
+
+        quote_button = tk.Button(actions, text="GET PRICE QUOTE", command=request_quote,
+                                 bg="#087fce", fg="white", relief="flat", padx=12, pady=9)
+        quote_button.pack(side="left", padx=(0, 7))
+        order_button = tk.Button(actions, text="CREATE ORDER", command=create_order,
+                                 bg=PANEL2, fg=WHITE, relief="flat", padx=12, pady=9)
+        order_button.pack(side="left", padx=7)
+        collect_button = tk.Button(actions, text="START COLLECTION", command=start_collection,
+                                   bg=PANEL2, fg=WHITE, relief="flat", padx=12, pady=9, state="disabled")
+        collect_button.pack(side="left", padx=7)
+        verify_button = tk.Button(actions, text="VERIFY PAYMENT", command=verify_payment,
+                                  bg="#087fce", fg="white", relief="flat", padx=12, pady=9, state="disabled")
+        verify_button.pack(side="left", padx=7)
+
+    def show_license_status(self):
+        """Show TECHNOVA license status using the isolated licensing API."""
+        self.clear_page()
+        tk.Label(
+            self.page_area, text="TECHNOVA LICENSE",
+            font=("Arial", 17, "bold"), fg=CYAN, bg=PANEL
+        ).pack(anchor="w", padx=18, pady=(18, 8))
+        tk.Label(
+            self.page_area,
+            text=("Validate a TECHNOVA license with the official licensing server.\n"
+                  "Set TECHNOVA_LICENSING_URL before using online validation."),
+            font=("Arial", 10), fg=MUTED, bg=PANEL, justify="left"
+        ).pack(anchor="w", padx=18, pady=6)
+        key_entry = tk.Entry(
+            self.page_area, show="•", width=54, font=("Arial", 11),
+            bg=PANEL2, fg=WHITE, insertbackground=WHITE, relief="flat"
+        )
+        key_entry.pack(anchor="w", padx=18, pady=10, ipady=8)
+        result_label = tk.Label(
+            self.page_area, text="No validation performed yet.",
+            font=("Arial", 11), fg=WHITE, bg=PANEL, justify="left"
+        )
+        result_label.pack(anchor="w", padx=18, pady=12)
+
+        def validate_key():
+            from technova.licensing import (
+                LicensingServiceError, load_local_license_key,
+                save_local_license_key, validate_technova_license,
+            )
+            key = key_entry.get().strip() or load_local_license_key()
+            if not key:
+                result_label.configure(text="No saved license key. Enter a TECHNOVA key.", fg=MUTED)
+                return
+            try:
+                status = validate_technova_license(key)
+                if status.get("valid"):
+                    save_local_license_key(key)
+                    result_label.configure(
+                        text=(f"STATUS: ACTIVE\nPlan: {status.get('plan')}\n"
+                              f"Tier: {status.get('tier')}\n"
+                              f"Expires: {status.get('expires_at') or 'Lifetime'}"),
+                        fg="#68e0a3",
+                    )
+                else:
+                    result_label.configure(
+                        text=f"LICENSE NOT VALID\nReason: {status.get('reason', 'UNKNOWN')}",
+                        fg="#ff9b9b",
+                    )
+            except LicensingServiceError as exc:
+                result_label.configure(text=str(exc), fg="#ff9b9b")
+
+        tk.Button(
+            self.page_area, text="VALIDATE LICENSE", command=validate_key,
+            font=("Arial", 10, "bold"), bg="#087fce", fg="white",
+            activebackground=PURPLE, relief="flat", padx=18, pady=10,
+        ).pack(anchor="w", padx=18, pady=6)
 
     def show_manufacturer_page(self, selected_name=None):
         self.clear_page()
